@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getCurrentUser } from '@/lib/auth';
 import {
+  AppError,
   enviarParaPatrimonio,
   validarPatrimonio,
   aprovarOrigem,
@@ -87,9 +88,10 @@ export async function POST(
     });
   } catch (error: any) {
     console.error('Erro ao executar ação de transferência:', error);
+    const statusCode = error instanceof AppError ? error.status : 400;
     return NextResponse.json(
       { error: error.message || 'Falha ao processar a ação solicitada.' },
-      { status: 400 }
+      { status: statusCode }
     );
   }
 }

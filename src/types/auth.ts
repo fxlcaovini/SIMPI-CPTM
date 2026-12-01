@@ -11,7 +11,9 @@ export interface UserSession {
   email: string;
   matricula: string | null;
   perfil: PerfilUsuarioEnum;
-  unidadeId: string;
-  unidadeNome?: string;
-  unidadeSigla?: string | null;
+  localizacaoId: string;
+  localizacaoCodigo: string;
+  localizacaoNome: string;
+  unidadeCodigo: string;
+  unidadeNome: string;
 }

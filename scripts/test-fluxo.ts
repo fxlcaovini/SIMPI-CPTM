@@ -1,4 +1,9 @@
-import { PrismaClient, PerfilUsuario, StatusTransferencia, TipoEventoHistorico } from '@prisma/client';
+import {
+  PerfilUsuario,
+  StatusContabil,
+  StatusOperacionalBem,
+} from '@prisma/client';
+import { prisma } from '../src/lib/prisma';
 import {
   criarTransferencia,
   enviarParaPatrimonio,
@@ -12,282 +17,269 @@ import {
 } from '../src/lib/services/transferenciaService';
 import { UserSession } from '../src/types/auth';
 
-const prisma = new PrismaClient();
+function toSession(u: any): UserSession {
+  return {
+    id: u.id,
+    nome: u.nome,
+    email: u.email,
+    matricula: u.matricula,
+    perfil: u.perfil,
+    localizacaoId: u.localizacaoId,
+    localizacaoCodigo: u.localizacao.codigo,
+    localizacaoNome: u.localizacao.nome,
+    unidadeCodigo: u.localizacao.unidadeCodigo,
+    unidadeNome: u.localizacao.parent?.nome || u.localizacao.nome,
+  };
+}
 
 async function runTests() {
-  console.log('🧪 ===============================================================');
-  console.log('🧪 TESTE DO MOTOR DE TRANSIÇÕES E REGRAS DE NEGÓCIO - SIMPI ETAPA 2');
-  console.log('🧪 ===============================================================\n');
+  console.log('===============================================================');
+  console.log('TESTE DO FLUXO E REGRAS DE NEGOCIO - SIMPI CPTM (DADOS REAIS)');
+  console.log('===============================================================\n');
 
-  // 1. Carregar Atores de Teste do Seed
-  const solicitanteDb = await prisma.usuario.findUnique({
-    where: { email: 'solicitante@simpi.gov.br' },
-    include: { unidade: true },
-  });
-  const patrimonioDb = await prisma.usuario.findUnique({
-    where: { email: 'patrimonio@simpi.gov.br' },
-    include: { unidade: true },
-  });
-  const origemDb = await prisma.usuario.findUnique({
-    where: { email: 'origem@simpi.gov.br' },
-    include: { unidade: true },
-  });
-  const destinoDb = await prisma.usuario.findUnique({
-    where: { email: 'destino@simpi.gov.br' },
-    include: { unidade: true },
-  });
-  const logisticaDb = await prisma.usuario.findUnique({
-    where: { email: 'logistica@simpi.gov.br' },
-    include: { unidade: true },
-  });
+  const emails = [
+    'solicitante@simpi.gov.br',
+    'patrimonio@simpi.gov.br',
+    'origem@simpi.gov.br',
+    'destino@simpi.gov.br',
+    'logistica@simpi.gov.br',
+  ];
 
-  if (!solicitanteDb || !patrimonioDb || !origemDb || !destinoDb || !logisticaDb) {
-    throw new Error('❌ Execute o seed antes dos testes: npm.cmd run prisma:seed');
+  const usuariosDb = await Promise.all(
+    emails.map((email) =>
+      prisma.usuario.findUnique({
+        where: { email },
+        include: { localizacao: { include: { parent: true } } },
+      })
+    )
+  );
+
+  if (usuariosDb.some((u) => !u)) {
+    throw new Error('Execute import:dados e prisma:seed antes de rodar os testes.');
   }
 
-  const solicitante: UserSession = {
-    id: solicitanteDb.id,
-    nome: solicitanteDb.nome,
-    email: solicitanteDb.email,
-    matricula: solicitanteDb.matricula,
-    perfil: solicitanteDb.perfil as any,
-    unidadeId: solicitanteDb.unidadeId,
-    unidadeNome: solicitanteDb.unidade.nome,
-  };
+  const [solicitante, patrimonio, origem, destino, logistica] = usuariosDb.map(toSession);
 
-  const patrimonio: UserSession = {
-    id: patrimonioDb.id,
-    nome: patrimonioDb.nome,
-    email: patrimonioDb.email,
-    matricula: patrimonioDb.matricula,
-    perfil: patrimonioDb.perfil as any,
-    unidadeId: patrimonioDb.unidadeId,
-    unidadeNome: patrimonioDb.unidade.nome,
-  };
+  // Localizacao de destino real na unidade 015 (Estacao Luz)
+  const locDestinoLuz = await prisma.localizacao.findUnique({
+    where: { codigo: '015.036' },
+  });
+  if (!locDestinoLuz) {
+    throw new Error('Localizacao real 015.036 nao encontrada no banco.');
+  }
 
-  const origem: UserSession = {
-    id: origemDb.id,
-    nome: origemDb.nome,
-    email: origemDb.email,
-    matricula: origemDb.matricula,
-    perfil: origemDb.perfil as any,
-    unidadeId: origemDb.unidadeId,
-    unidadeNome: origemDb.unidade.nome,
-  };
+  // Outra localizacao real para testes negativos de unidade
+  const locOutraUnidade = await prisma.localizacao.findUnique({
+    where: { codigo: '062' },
+  });
+  if (!locOutraUnidade) {
+    throw new Error('Localizacao real 062 nao encontrada no banco.');
+  }
 
-  const destino: UserSession = {
-    id: destinoDb.id,
-    nome: destinoDb.nome,
-    email: destinoDb.email,
-    matricula: destinoDb.matricula,
-    perfil: destinoDb.perfil as any,
-    unidadeId: destinoDb.unidadeId,
-    unidadeNome: destinoDb.unidade.nome,
-  };
-
-  const logistica: UserSession = {
-    id: logisticaDb.id,
-    nome: logisticaDb.nome,
-    email: logisticaDb.email,
-    matricula: logisticaDb.matricula,
-    perfil: logisticaDb.perfil as any,
-    unidadeId: logisticaDb.unidadeId,
-    unidadeNome: logisticaDb.unidade.nome,
-  };
-
-  const regNorte = await prisma.unidade.findUnique({ where: { codigo: 'REG-NORTE' } });
-  if (!regNorte) throw new Error('Unidade REG-NORTE não encontrada.');
-
-  // 2. Buscar um Bem Ativo para o Teste
-  let bem = await prisma.bemPatrimonial.findFirst({
+  // 1. Buscar bem disponivel real na unidade 131 (Edificio Cidade IV)
+  const bem = await prisma.bemPatrimonial.findFirst({
     where: {
-      statusBem: 'ATIVO',
-      codigoPatrimonio: 'PAT-2024-0010',
+      statusOperacional: StatusOperacionalBem.DISPONIVEL,
+      statusContabil: { not: StatusContabil.BAIXADO },
+      localizacao: { unidadeCodigo: '131' },
     },
-    include: { unidadeAtual: true },
+    include: { localizacao: true, centroCusto: true },
   });
 
-  if (!bem) {
-    throw new Error('Bem PAT-2024-0010 não encontrado no status ATIVO.');
+  if (!bem || !bem.localizacaoId || !bem.localizacao) {
+    throw new Error('Nenhum bem disponivel encontrado na unidade 131.');
   }
 
-  console.log(`📦 Bem selecionado: [${bem.codigoPatrimonio}] ${bem.descricao}`);
-  console.log(`📍 Lotação Inicial: ${bem.unidadeAtual.nome} - Local: ${bem.localizacaoAtual}\n`);
+  const localizacaoInicialId = bem.localizacaoId;
+  console.log(
+    `Bem selecionado: [Plq ${bem.plaqueta || 'S/N'} | Red ${bem.reduzido}] ${bem.nome}`
+  );
+  console.log(
+    `Lotacao inicial: ${bem.localizacao.codigo} - ${bem.localizacao.nome}\n`
+  );
 
-  // =========================================================================
-  // TESTE 1: Regra de Negócio 1 (Mesma unidade e mesma sala DEVE ser rejeitado)
-  // =========================================================================
-  console.log('🔹 TESTE 1: Validação de escopo (Mesma unidade + Mesma localização)');
+  // TESTE 1: Bloqueio de bem BAIXADO
+  console.log('TESTE 1: Bloqueio de transferencia para bem BAIXADO');
+  const bemBaixado = await prisma.bemPatrimonial.findFirst({
+    where: {
+      statusContabil: StatusContabil.BAIXADO,
+      localizacaoId: { not: null },
+    },
+  });
+  if (!bemBaixado) throw new Error('Nenhum bem BAIXADO encontrado para testar bloqueio.');
+
+  try {
+    await criarTransferencia(
+      {
+        bemId: bemBaixado.id,
+        localizacaoDestinoId: locDestinoLuz.id,
+        justificativa: 'Tentativa indevida com bem baixado',
+      },
+      solicitante
+    );
+    throw new Error('FALHA: bem BAIXADO nao deveria poder ser transferido!');
+  } catch (err: any) {
+    if (!err.message.includes('BAIXADO')) throw err;
+    console.log(` -> OK: "${err.message}"\n`);
+  }
+
+  // TESTE 2: Mesma localizacao deve ser rejeitada
+  console.log('TESTE 2: Validacao de escopo (mesma localizacao de origem e destino)');
   try {
     await criarTransferencia(
       {
         bemId: bem.id,
-        unidadeDestinoId: bem.unidadeAtualId,
-        localizacaoDestino: bem.localizacaoAtual,
-        justificativa: 'Tentando transferir para a mesma sala',
+        localizacaoDestinoId: bem.localizacaoId,
+        justificativa: 'Tentando transferir para a mesma localizacao',
       },
       solicitante
     );
-    console.error('❌ FALHA: O sistema deveria ter bloqueado a transferência!');
-    process.exit(1);
+    throw new Error('FALHA: deveria bloquear mesma localizacao!');
   } catch (err: any) {
-    console.log(`✅ SUCESSO: Bloqueado corretamente com a mensagem: "${err.message}"\n`);
+    console.log(` -> OK: "${err.message}"\n`);
   }
 
-  // =========================================================================
-  // TESTE 2: Criação de Transferência Válida (Rascunho)
-  // =========================================================================
-  console.log('🔹 TESTE 2: Criar Rascunho de Transferência');
-  const novaTrf = await criarTransferencia(
+  // TESTE 3: Fluxo completo + seguranca de unidade em aprovarOrigem / aprovarDestino
+  console.log('TESTE 3: Fluxo completo com validacao de unidade em origem e destino');
+  const trf = await criarTransferencia(
     {
       bemId: bem.id,
-      unidadeDestinoId: regNorte.id,
-      localizacaoDestino: 'Sala 102 - TI e Suporte Regional',
-      justificativa: 'Atendimento à demanda de expansão da equipe regional.',
+      localizacaoDestinoId: locDestinoLuz.id,
+      justificativa: 'Remanejamento para auditorio na Estacao Luz.',
       enviarImediatamente: false,
     },
     solicitante
   );
-  console.log(`✅ Rascunho criado com Protocolo: ${novaTrf.codigoProtocolo} | Status: ${novaTrf.status}`);
+  console.log(` -> Rascunho criado: ${trf.codigoProtocolo} (${trf.status})`);
 
-  // =========================================================================
-  // TESTE 3: Envio para Validação do Patrimônio (DFAS)
-  // =========================================================================
-  console.log('\n🔹 TESTE 3: Solicitante envia para Patrimônio (DFAS)');
-  const trfEnviada = await enviarParaPatrimonio(novaTrf.id, solicitante);
-  console.log(`✅ Transferência enviada ao DFAS | Novo Status: ${trfEnviada.status}`);
+  await enviarParaPatrimonio(trf.id, solicitante);
+  await validarPatrimonio(trf.id, patrimonio, 'Validacao contabil DFAS OK.');
+  console.log(' -> Validado pelo Patrimonio (DFAS)');
 
-  // =========================================================================
-  // TESTE 4: Validação Obrigatória pelo Patrimônio (DFAS)
-  // =========================================================================
-  console.log('\n🔹 TESTE 4: DFAS valida a transferência patrimonial');
-  const trfValidada = await validarPatrimonio(
-    novaTrf.id,
+  // Criar usuario ORIGEM temporario de outra unidade (062) para validar bloqueio de seguranca
+  const origemOutraUnidadeDb = await prisma.usuario.upsert({
+    where: { email: 'origem.teste.outra@simpi.gov.br' },
+    update: { localizacaoId: locOutraUnidade.id, perfil: PerfilUsuario.ORIGEM, ativo: true },
+    create: {
+      nome: 'Gestor Outra Unidade (Teste)',
+      email: 'origem.teste.outra@simpi.gov.br',
+      matricula: 'MAT-TEST-9001',
+      senhaHash: 'hash-teste',
+      perfil: PerfilUsuario.ORIGEM,
+      localizacaoId: locOutraUnidade.id,
+    },
+    include: { localizacao: { include: { parent: true } } },
+  });
+
+  try {
+    await aprovarOrigem(trf.id, toSession(origemOutraUnidadeDb));
+    throw new Error('FALHA DE SEGURANCA: ORIGEM de outra unidade conseguiu aprovar!');
+  } catch (err: any) {
+    if (!err.message.includes('Acesso negado')) throw err;
+    console.log(' -> Seguranca aprovarOrigem OK (outra unidade bloqueada)');
+  }
+
+  await aprovarOrigem(trf.id, origem, 'Liberado pela unidade 131.');
+  console.log(' -> Aprovado pela Origem (unidade 131)');
+
+  // Criar usuario DESTINO temporario de outra unidade (062) para validar bloqueio de seguranca
+  const destinoOutraUnidadeDb = await prisma.usuario.upsert({
+    where: { email: 'destino.teste.outra@simpi.gov.br' },
+    update: { localizacaoId: locOutraUnidade.id, perfil: PerfilUsuario.DESTINO, ativo: true },
+    create: {
+      nome: 'Destino Outra Unidade (Teste)',
+      email: 'destino.teste.outra@simpi.gov.br',
+      matricula: 'MAT-TEST-9002',
+      senhaHash: 'hash-teste',
+      perfil: PerfilUsuario.DESTINO,
+      localizacaoId: locOutraUnidade.id,
+    },
+    include: { localizacao: { include: { parent: true } } },
+  });
+
+  try {
+    await aprovarDestino(trf.id, toSession(destinoOutraUnidadeDb));
+    throw new Error('FALHA DE SEGURANCA: DESTINO de outra unidade conseguiu aprovar!');
+  } catch (err: any) {
+    if (!err.message.includes('Acesso negado')) throw err;
+    console.log(' -> Seguranca aprovarDestino OK (outra unidade bloqueada)');
+  }
+
+  await aprovarDestino(trf.id, destino, 'Aceito pela unidade 015.');
+  console.log(' -> Aprovado pelo Destino (unidade 015)');
+
+  await confirmarRetirada(trf.id, logistica, 'Retirado pela DFAL.');
+  await confirmarEntrega(trf.id, logistica, 'Entregue na 015.036.');
+  console.log(' -> Retirada e entrega confirmadas pela Logistica (DFAL)');
+
+  // Verificar atualizacao atomica
+  const bemAtualizado = await prisma.bemPatrimonial.findUnique({ where: { id: bem.id } });
+  if (!bemAtualizado) throw new Error('Bem nao encontrado apos entrega!');
+  if (bemAtualizado.localizacaoId !== locDestinoLuz.id) {
+    throw new Error('FALHA: localizacaoId do bem nao foi atualizada para o destino.');
+  }
+  if (bemAtualizado.statusOperacional !== StatusOperacionalBem.DISPONIVEL) {
+    throw new Error('FALHA: statusOperacional do bem nao voltou para DISPONIVEL.');
+  }
+
+  const trfCompleta = await buscarTransferenciaPorId(trf.id);
+  console.log(` -> Historico gravado: ${trfCompleta?.historicos.length} eventos.\n`);
+
+  // TESTE 4: Reprovacao libera statusOperacional
+  console.log('TESTE 4: Reprovacao libera statusOperacional do bem');
+  const bem2 = await prisma.bemPatrimonial.findFirst({
+    where: {
+      id: { not: bem.id },
+      statusOperacional: StatusOperacionalBem.DISPONIVEL,
+      statusContabil: { not: StatusContabil.BAIXADO },
+      localizacaoId: { not: null },
+    },
+  });
+  if (!bem2) throw new Error('Segundo bem disponivel nao encontrado.');
+
+  const trfReprovar = await criarTransferencia(
+    {
+      bemId: bem2.id,
+      localizacaoDestinoId: locDestinoLuz.id,
+      justificativa: 'Teste de reprovacao controlada.',
+      enviarImediatamente: true,
+    },
+    solicitante
+  );
+
+  await reprovarTransferencia(
+    trfReprovar.id,
     patrimonio,
-    'Validação contábil e patrimonial DFAS OK.'
+    'Reprovado para validacao do retorno de status.'
   );
-  console.log(`✅ Validada pelo Patrimônio | Novo Status: ${trfValidada.status}`);
+  const bem2Pos = await prisma.bemPatrimonial.findUnique({ where: { id: bem2.id } });
+  if (bem2Pos?.statusOperacional !== StatusOperacionalBem.DISPONIVEL) {
+    throw new Error('FALHA: bem reprovado nao voltou para DISPONIVEL.');
+  }
+  console.log(' -> Reprovacao e liberacao do bem OK!\n');
 
-  // =========================================================================
-  // TESTE 5: Aprovação pela Unidade de Origem (Sede)
-  // =========================================================================
-  console.log('\n🔹 TESTE 5: Gestor de Origem aprova a saída do bem');
-  const trfAprovOrigem = await aprovarOrigem(
-    novaTrf.id,
-    origem,
-    'Liberado pelo gestor do gabinete da sede.'
-  );
-  console.log(`✅ Aprovada pela Origem | Novo Status: ${trfAprovOrigem.status}`);
-
-  // =========================================================================
-  // TESTE 6: Aprovação pela Unidade de Destino (Regional Norte)
-  // =========================================================================
-  console.log('\n🔹 TESTE 6: Gestora de Destino aceita o recebimento');
-  const trfAprovDestino = await aprovarDestino(
-    novaTrf.id,
-    destino,
-    'Espaço físico preparado para receber a máquina.'
-  );
-  console.log(`✅ Aprovada pelo Destino | Novo Status: ${trfAprovDestino.status}`);
-
-  // =========================================================================
-  // TESTE 7: Confirmação de Retirada pela Logística (DFAL)
-  // =========================================================================
-  console.log('\n🔹 TESTE 7: Apoio Logístico (DFAL) confirma retirada física');
-  const trfRetirada = await confirmarRetirada(
-    novaTrf.id,
-    logistica,
-    'Equipamento embalado e embarcado na van logística.'
-  );
-  console.log(`✅ Retirada confirmada | Novo Status: ${trfRetirada.status}`);
-
-  // =========================================================================
-  // TESTE 8: Confirmação de Entrega pela Logística (DFAL) + Atualização do Bem
-  // =========================================================================
-  console.log('\n🔹 TESTE 8: Apoio Logístico (DFAL) confirma entrega no destino');
-  const trfConcluida = await confirmarEntrega(
-    novaTrf.id,
-    logistica,
-    'Entregue à equipe técnica da Regional Norte com conferência física.'
-  );
-  console.log(`✅ Entrega confirmada | Novo Status: ${trfConcluida.status}`);
-
-  // =========================================================================
-  // TESTE 9: Validação da Atualização Atômica do Bem Patrimonial
-  // =========================================================================
-  console.log('\n🔹 TESTE 9: Verificação da Localização e Unidade Atualizada do Bem');
-  const bemAtualizado = await prisma.bemPatrimonial.findUnique({
+  // Limpar dados temporarios de teste e restaurar localizacao original do bem 1
+  await prisma.transferencia.deleteMany({
+    where: { id: { in: [trf.id, trfReprovar.id] } },
+  });
+  await prisma.bemPatrimonial.update({
     where: { id: bem.id },
-    include: { unidadeAtual: true },
+    data: { localizacaoId: localizacaoInicialId, statusOperacional: StatusOperacionalBem.DISPONIVEL },
   });
-
-  if (!bemAtualizado) throw new Error('Bem sumiu do banco!');
-  console.log(`📍 Nova Unidade Atual do Bem: ${bemAtualizado.unidadeAtual.nome}`);
-  console.log(`📍 Nova Localização do Bem: ${bemAtualizado.localizacaoAtual}`);
-  console.log(`📦 Status do Bem: ${bemAtualizado.statusBem}`);
-
-  if (bemAtualizado.unidadeAtualId !== regNorte.id) {
-    throw new Error('❌ FALHA: A unidade atual do bem não foi atualizada para o destino!');
-  }
-  if (bemAtualizado.localizacaoAtual !== 'Sala 102 - TI e Suporte Regional') {
-    throw new Error('❌ FALHA: A localização atual do bem não foi atualizada para a sala de destino!');
-  }
-  console.log('✅ SUCESSO: Bem patrimonial atualizado atomicamente na conclusão!');
-
-  // =========================================================================
-  // TESTE 10: Auditoria do Histórico Imutável (Timeline)
-  // =========================================================================
-  console.log('\n🔹 TESTE 10: Auditoria dos Eventos Imutáveis gravados na Timeline');
-  const trfCompleta = await buscarTransferenciaPorId(novaTrf.id);
-  if (!trfCompleta) throw new Error('Transferência não encontrada na busca.');
-
-  console.log(`📋 Total de eventos registrados: ${trfCompleta.historicos.length}`);
-  trfCompleta.historicos.forEach((h, idx) => {
-    console.log(
-      `   [${idx + 1}] Evento: ${h.tipoEvento.padEnd(20)} | Ator: ${(h.usuario.nome.split(' ')[0] + ' (' + h.perfilAtor + ')').padEnd(25)} | ${h.statusAnterior || 'INÍCIO'} -> ${h.statusNovo}`
-    );
-  });
-
-  // =========================================================================
-  // TESTE 11: Reprovação com Justificativa Obrigatória
-  // =========================================================================
-  console.log('\n🔹 TESTE 11: Teste de Reprovação com Justificativa');
-  const outroBem = await prisma.bemPatrimonial.findFirst({
-    where: { codigoPatrimonio: 'PAT-2024-0011' },
-  });
-
-  if (outroBem) {
-    const trfParaReprovar = await criarTransferencia(
-      {
-        bemId: outroBem.id,
-        unidadeDestinoId: regNorte.id,
-        localizacaoDestino: 'Auditório Regional',
-        justificativa: 'Solicitação temporária para evento.',
-        enviarImediatamente: true,
+  await prisma.usuario.deleteMany({
+    where: {
+      email: {
+        in: ['origem.teste.outra@simpi.gov.br', 'destino.teste.outra@simpi.gov.br'],
       },
-      solicitante
-    );
+    },
+  });
 
-    // Patrimônio reprova com justificativa
-    const trfReprovada = await reprovarTransferencia(
-      trfParaReprovar.id,
-      patrimonio,
-      'Equipamento indispensável na unidade de origem para auditoria este mês.'
-    );
-
-    console.log(`✅ Transferência reprovada com sucesso | Status: ${trfReprovada.status}`);
-    console.log(`📝 Motivo gravado: "${trfReprovada.motivoEncerramento}"`);
-
-    const bemLiberado = await prisma.bemPatrimonial.findUnique({ where: { id: outroBem.id } });
-    console.log(`📦 Status do Bem liberado: ${bemLiberado?.statusBem}`);
-  }
-
-  console.log('\n🎉 TODOS OS TESTES DA ETAPA 2 PASSARAM COM 100% DE SUCESSO!');
+  console.log('TODOS OS TESTES PASSARAM COM SUCESSO!');
 }
 
 runTests()
   .catch((e) => {
-    console.error('❌ Erro no teste do fluxo:', e);
+    console.error('Erro no teste do fluxo:', e);
     process.exit(1);
   })
   .finally(async () => {

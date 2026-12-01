@@ -16,7 +16,6 @@ export async function POST(request: Request) {
 
     const cleanIdentificador = String(identificador).trim().toLowerCase();
 
-    // Busca usuário por e-mail ou matrícula (case-insensitive para e-mail/matrícula)
     const usuario = await prisma.usuario.findFirst({
       where: {
         AND: [
@@ -30,7 +29,11 @@ export async function POST(request: Request) {
         ],
       },
       include: {
-        unidade: true,
+        localizacao: {
+          include: {
+            parent: true,
+          },
+        },
       },
     });
 
@@ -49,16 +52,17 @@ export async function POST(request: Request) {
       );
     }
 
-    // Gerar JWT de Sessão
     const sessionPayload = {
       id: usuario.id,
       nome: usuario.nome,
       email: usuario.email,
       matricula: usuario.matricula,
       perfil: usuario.perfil,
-      unidadeId: usuario.unidadeId,
-      unidadeNome: usuario.unidade.nome,
-      unidadeSigla: usuario.unidade.sigla,
+      localizacaoId: usuario.localizacaoId,
+      localizacaoCodigo: usuario.localizacao.codigo,
+      localizacaoNome: usuario.localizacao.nome,
+      unidadeCodigo: usuario.localizacao.unidadeCodigo,
+      unidadeNome: usuario.localizacao.parent?.nome || usuario.localizacao.nome,
     };
 
     const token = await createSessionToken(sessionPayload);
@@ -69,7 +73,6 @@ export async function POST(request: Request) {
       message: 'Login realizado com sucesso.',
     });
 
-    // Configurar Cookie HTTP-only
     response.cookies.set({
       name: COOKIE_NAME,
       value: token,
@@ -77,7 +80,7 @@ export async function POST(request: Request) {
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',
       path: '/',
-      maxAge: 60 * 60 * 24 * 7, // 7 dias
+      maxAge: 60 * 60 * 24 * 7,
     });
 
     return response;

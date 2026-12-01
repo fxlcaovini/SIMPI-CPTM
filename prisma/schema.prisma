@@ -15,6 +15,17 @@ enum PerfilUsuario {
   LOGISTICA
 }
 
+enum StatusContabil {
+  NORMAL
+  DEPRECIADO
+  BAIXADO
+}
+
+enum StatusOperacionalBem {
+  DISPONIVEL
+  EM_TRANSFERENCIA
+}
+
 enum StatusTransferencia {
   RASCUNHO
   AGUARDANDO_PATRIMONIO
@@ -40,72 +51,127 @@ enum TipoEventoHistorico {
   ENTREGA_CONFIRMADA
 }
 
-model Unidade {
-  id        String   @id @default(cuid())
-  codigo    String   @unique
-  nome      String
-  sigla     String?
-  ativo     Boolean  @default(true)
-  criadoEm  DateTime @default(now())
+model CentroCusto {
+  id             String   @id @default(cuid())
+  codigo         String   @unique
+  codigoReduzido String?
+  sigla          String?
+  nome           String
+  linha          String?
+  descricaoLinha String?
+  ativo          Boolean  @default(true)
+  criadoEm       DateTime @default(now())
+
+  bens BemPatrimonial[]
+
+  @@index([sigla])
+  @@index([nome])
+}
+
+model Funcionario {
+  id       String   @id @default(cuid())
+  codigo   String   @unique
+  nome     String
+  ativo    Boolean  @default(true)
+  criadoEm DateTime @default(now())
+
+  localizacoesResponsavel Localizacao[]    @relation("ResponsavelLocalizacao")
+  bensDetidos             BemPatrimonial[]
+
+  @@index([nome])
+}
+
+model Localizacao {
+  id                       String       @id @default(cuid())
+  codigo                   String       @unique
+  nome                     String
+  descricao                String?
+  nivel                    Int
+  unidadeCodigo            String
+  parentId                 String?
+  parent                   Localizacao? @relation("LocalizacaoHierarquia", fields: [parentId], references: [id])
+  filhos                   Localizacao[] @relation("LocalizacaoHierarquia")
+  funcionarioResponsavelId String?
+  funcionarioResponsavel   Funcionario? @relation("ResponsavelLocalizacao", fields: [funcionarioResponsavelId], references: [id])
+  ativo                    Boolean      @default(true)
+  criadoEm                 DateTime     @default(now())
 
   usuarios              Usuario[]
   bensAtuais            BemPatrimonial[]
   transferenciasOrigem  Transferencia[]  @relation("OrigemTransferencias")
   transferenciasDestino Transferencia[]  @relation("DestinoTransferencias")
+
+  @@index([nivel])
+  @@index([parentId])
+  @@index([unidadeCodigo])
+  @@index([nome])
 }
 
 model Usuario {
-  id         String        @id @default(cuid())
-  nome       String
-  email      String        @unique
-  matricula  String?       @unique
-  senhaHash  String
-  perfil     PerfilUsuario
-  unidadeId  String
-  unidade    Unidade       @relation(fields: [unidadeId], references: [id])
-  ativo      Boolean       @default(true)
-  criadoEm   DateTime      @default(now())
+  id            String        @id @default(cuid())
+  nome          String
+  email         String        @unique
+  matricula     String?       @unique
+  senhaHash     String
+  perfil        PerfilUsuario
+  localizacaoId String
+  localizacao   Localizacao   @relation(fields: [localizacaoId], references: [id])
+  ativo         Boolean       @default(true)
+  criadoEm      DateTime      @default(now())
 
-  transferenciasSolicitadas          Transferencia[]          @relation("SolicitanteTransferencias")
-  transferenciasValidadasPatrimonio  Transferencia[]          @relation("ValidadorPatrimonio")
-  transferenciasAprovadasOrigem      Transferencia[]          @relation("AprovadorOrigem")
-  transferenciasAprovadasDestino     Transferencia[]          @relation("AprovadorDestino")
-  transferenciasRetiradas            Transferencia[]          @relation("RetiradorLogistica")
-  transferenciasEntregues            Transferencia[]          @relation("EntregadorLogistica")
-  historicos                         HistoricoTransferencia[]
+  transferenciasSolicitadas         Transferencia[]          @relation("SolicitanteTransferencias")
+  transferenciasValidadasPatrimonio Transferencia[]          @relation("ValidadorPatrimonio")
+  transferenciasAprovadasOrigem     Transferencia[]          @relation("AprovadorOrigem")
+  transferenciasAprovadasDestino    Transferencia[]          @relation("AprovadorDestino")
+  transferenciasRetiradas           Transferencia[]          @relation("RetiradorLogistica")
+  transferenciasEntregues           Transferencia[]          @relation("EntregadorLogistica")
+  historicos                        HistoricoTransferencia[]
+
+  @@index([localizacaoId])
 }
 
 model BemPatrimonial {
-  id               String   @id @default(cuid())
-  codigoPatrimonio String   @unique
-  descricao        String
-  numeroSerie      String?
-  unidadeAtualId   String
-  unidadeAtual     Unidade  @relation(fields: [unidadeAtualId], references: [id])
-  localizacaoAtual String
-  statusBem        String   @default("ATIVO")
-  criadoEm         DateTime @default(now())
-  atualizadoEm     DateTime @updatedAt
+  id                    String               @id @default(cuid())
+  reduzido              String               @unique
+  plaqueta              String?
+  nome                  String
+  contaContabil         String
+  statusContabil        StatusContabil
+  statusOperacional     StatusOperacionalBem @default(DISPONIVEL)
+  centroCustoId         String?
+  centroCusto           CentroCusto?         @relation(fields: [centroCustoId], references: [id])
+  localizacaoId         String?
+  localizacao           Localizacao?         @relation(fields: [localizacaoId], references: [id])
+  funcionarioDetentorId String?
+  funcionarioDetentor   Funcionario?         @relation(fields: [funcionarioDetentorId], references: [id])
+  criadoEm              DateTime             @default(now())
+  atualizadoEm          DateTime             @updatedAt
 
   transferencias Transferencia[]
+
+  @@index([plaqueta])
+  @@index([nome])
+  @@index([statusContabil])
+  @@index([statusOperacional])
+  @@index([centroCustoId])
+  @@index([localizacaoId])
+  @@index([funcionarioDetentorId])
 }
 
 model Transferencia {
-  id                 String              @id @default(cuid())
-  codigoProtocolo    String              @unique
-  bemId              String
-  bem                BemPatrimonial      @relation(fields: [bemId], references: [id])
-  solicitanteId      String
-  solicitante        Usuario             @relation("SolicitanteTransferencias", fields: [solicitanteId], references: [id])
-  unidadeOrigemId    String
-  unidadeOrigem      Unidade             @relation("OrigemTransferencias", fields: [unidadeOrigemId], references: [id])
-  localizacaoOrigem  String
-  unidadeDestinoId   String
-  unidadeDestino     Unidade             @relation("DestinoTransferencias", fields: [unidadeDestinoId], references: [id])
-  localizacaoDestino String
-  justificativa      String
-  motivoEncerramento String?
-  status             StatusTransferencia @default(RASCUNHO)
+  id                   String              @id @default(cuid())
+  codigoProtocolo      String              @unique
+  bemId                String
+  bem                  BemPatrimonial      @relation(fields: [bemId], references: [id])
+  solicitanteId        String
+  solicitante          Usuario             @relation("SolicitanteTransferencias", fields: [solicitanteId], references: [id])
+  localizacaoOrigemId  String
+  localizacaoOrigem    Localizacao         @relation("OrigemTransferencias", fields: [localizacaoOrigemId], references: [id])
+  localizacaoDestinoId String
+  localizacaoDestino   Localizacao         @relation("DestinoTransferencias", fields: [localizacaoDestinoId], references: [id])
+  justificativa        String
+  motivoEncerramento   String?
+  status               StatusTransferencia @default(RASCUNHO)
 
   // Validação Patrimônio (DFAS)
   validadoPatrimonioEm   DateTime?
@@ -132,24 +198,29 @@ model Transferencia {
   entregaPorId String?
   entregaPor   Usuario?  @relation("EntregadorLogistica", fields: [entregaPorId], references: [id])
 
-  criadoEm     DateTime  @default(now())
-  atualizadoEm DateTime  @updatedAt
+  criadoEm     DateTime @default(now())
+  atualizadoEm DateTime @updatedAt
 
   historicos HistoricoTransferencia[]
+
+  @@index([status])
+  @@index([bemId])
+  @@index([localizacaoOrigemId])
+  @@index([localizacaoDestinoId])
 }
 
 model HistoricoTransferencia {
-  id              String              @id @default(cuid())
+  id              String               @id @default(cuid())
   transferenciaId String
-  transferencia   Transferencia       @relation(fields: [transferenciaId], references: [id], onDelete: Cascade)
+  transferencia   Transferencia        @relation(fields: [transferenciaId], references: [id], onDelete: Cascade)
   usuarioId       String
-  usuario         Usuario             @relation(fields: [usuarioId], references: [id])
+  usuario         Usuario              @relation(fields: [usuarioId], references: [id])
   perfilAtor      PerfilUsuario
   tipoEvento      TipoEventoHistorico
   statusAnterior  StatusTransferencia?
   statusNovo      StatusTransferencia
   observacao      String?
-  ocorridoEm      DateTime            @default(now())
+  ocorridoEm      DateTime             @default(now())
 
   @@index([transferenciaId])
 }

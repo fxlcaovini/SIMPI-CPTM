@@ -2,14 +2,35 @@ import { redirect } from 'next/navigation';
 import { getCurrentUser } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import Navbar from '@/components/Navbar';
-import NovaTransferenciaForm from '@/components/NovaTransferenciaForm';
-import { ArrowLeft, PlusCircle } from 'lucide-react';
+import NovaTransferenciaForm, {
+  BemSelecionavel,
+  LocalizacaoSelecionavel,
+} from '@/components/NovaTransferenciaForm';
+import { ArrowLeft } from 'lucide-react';
 import Link from 'next/link';
-import { listarPendenciasDoUsuario } from '@/lib/services/transferenciaService';
+import {
+  listarBensPaginados,
+  listarPendenciasDoUsuario,
+} from '@/lib/services/transferenciaService';
 
 interface NovaTransferenciaPageProps {
   searchParams?: {
     bemId?: string;
+  };
+}
+
+function mapBem(b: any): BemSelecionavel {
+  return {
+    id: b.id,
+    reduzido: b.reduzido,
+    plaqueta: b.plaqueta,
+    nome: b.nome,
+    statusContabil: b.statusContabil,
+    localizacaoId: b.localizacao.id,
+    localizacaoCodigo: b.localizacao.codigo,
+    localizacaoNome: b.localizacao.nome,
+    unidadeCodigo: b.localizacao.unidadeCodigo,
+    unidadeNome: b.localizacao.parent?.nome || b.localizacao.nome,
   };
 }
 
@@ -19,93 +40,84 @@ export default async function NovaTransferenciaPage({
   const user = await getCurrentUser();
   if (!user) redirect('/login');
 
-  const pendencias = await listarPendenciasDoUsuario(user);
+  const [pendencias, bensResp, localizacoes] = await Promise.all([
+    listarPendenciasDoUsuario(user),
+    listarBensPaginados({ apenasDisponiveis: true, page: 1, pageSize: 25 }),
+    prisma.localizacao.findMany({
+      where: { ativo: true },
+      include: { parent: { select: { nome: true } } },
+      orderBy: { codigo: 'asc' },
+      take: 50,
+    }),
+  ]);
 
-  // Busca bens disponíveis (status ATIVO e sem transferência em andamento)
-  const bens = await prisma.bemPatrimonial.findMany({
-    where: {
-      statusBem: 'ATIVO',
-      transferencias: {
-        none: {
-          status: {
-            notIn: ['CONCLUIDA', 'REPROVADA', 'CANCELADA'],
-          },
-        },
-      },
-    },
-    include: { unidadeAtual: true },
-    orderBy: { codigoPatrimonio: 'asc' },
-  });
+  let initialSelectedBem: BemSelecionavel | null = null;
+  let bemBloqueadoMotivo: string | null = null;
 
-  // Busca todas as unidades ativas
-  const unidades = await prisma.unidade.findMany({
-    where: { ativo: true },
-    orderBy: { nome: 'asc' },
-  });
+  if (searchParams?.bemId) {
+    const bemParam = await prisma.bemPatrimonial.findUnique({
+      where: { id: searchParams.bemId },
+      include: { localizacao: { include: { parent: true } } },
+    });
+    if (bemParam) {
+      if (bemParam.statusContabil === 'BAIXADO') {
+        bemBloqueadoMotivo = `O bem Reduzido ${bemParam.reduzido} está com status BAIXADO e não pode ser transferido.`;
+      } else if (bemParam.statusOperacional !== 'DISPONIVEL') {
+        bemBloqueadoMotivo = `O bem Reduzido ${bemParam.reduzido} já está EM_TRANSFERENCIA.`;
+      } else if (!bemParam.localizacao) {
+        bemBloqueadoMotivo = `O bem Reduzido ${bemParam.reduzido} não possui localização física cadastrada.`;
+      } else {
+        initialSelectedBem = mapBem(bemParam);
+      }
+    }
+  }
 
-  const bensFormatados = bens.map((b) => ({
-    id: b.id,
-    codigoPatrimonio: b.codigoPatrimonio,
-    descricao: b.descricao,
-    unidadeAtualId: b.unidadeAtualId,
-    unidadeAtualNome: b.unidadeAtual.nome,
-    localizacaoAtual: b.localizacaoAtual,
-  }));
+  const initialBens: BemSelecionavel[] = bensResp.items
+    .filter((b) => b.localizacao)
+    .map(mapBem);
 
-  const unidadesFormatadas = unidades.map((u) => ({
-    id: u.id,
-    codigo: u.codigo,
-    nome: u.nome,
-    sigla: u.sigla,
+  const initialLocalizacoes: LocalizacaoSelecionavel[] = localizacoes.map((l) => ({
+    id: l.id,
+    codigo: l.codigo,
+    nome: l.nome,
+    nivel: l.nivel,
+    unidadeCodigo: l.unidadeCodigo,
+    parentNome: l.parent?.nome || null,
   }));
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-neutral-50 pb-16">
       <Navbar user={user} totalPendencias={pendencias.length} />
 
-      <main className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      <main className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-6">
         <div>
           <Link
             href="/bens"
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 transition mb-3"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-neutral-500 hover:text-neutral-900 transition mb-3"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Voltar para Consulta de Bens</span>
           </Link>
 
-          <div className="flex items-center gap-2">
-            <PlusCircle className="w-6 h-6 text-blue-600" />
-            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-              Nova Solicitação de Transferência
-            </h1>
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Preencha os dados de remanejamento. O processo passará por validação patrimonial (DFAS), aprovações de origem e destino e transporte logístico (DFAL).
+          <h1 className="text-2xl font-bold text-neutral-900 tracking-tight">
+            Nova Solicitação de Transferência
+          </h1>
+          <p className="text-xs text-neutral-500 mt-1">
+            Selecione o bem e a localização física real de destino. O processo seguirá o fluxo Patrimônio (DFAS) → Origem → Destino → Logística (DFAL).
           </p>
         </div>
 
-        {bensFormatados.length === 0 ? (
-          <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center">
-            <p className="text-sm font-semibold text-slate-700">
-              Não há bens patrimoniais ativos disponíveis para movimentação no momento.
-            </p>
-            <p className="text-xs text-slate-400 mt-1">
-              Todos os bens já possuem movimentação em andamento ou estão baixados.
-            </p>
-            <Link
-              href="/bens"
-              className="mt-4 inline-block px-4 py-2 bg-blue-600 text-white rounded-xl text-xs font-semibold"
-            >
-              Consultar Bens
-            </Link>
+        {bemBloqueadoMotivo && (
+          <div className="p-4 bg-red-50 border border-red-200 text-red-700 rounded-xl text-xs font-medium">
+            {bemBloqueadoMotivo}
           </div>
-        ) : (
-          <NovaTransferenciaForm
-            bens={bensFormatados}
-            unidades={unidadesFormatadas}
-            initialBemId={searchParams?.bemId}
-          />
         )}
+
+        <NovaTransferenciaForm
+          initialBens={initialBens}
+          initialLocalizacoes={initialLocalizacoes}
+          initialSelectedBem={initialSelectedBem}
+        />
       </main>
     </div>
   );

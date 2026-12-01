@@ -1,16 +1,27 @@
 import { prisma } from '@/lib/prisma';
 import {
+  Localizacao,
   PerfilUsuario,
+  Prisma,
+  StatusContabil,
+  StatusOperacionalBem,
   StatusTransferencia,
   TipoEventoHistorico,
-  Prisma,
 } from '@prisma/client';
 import { UserSession } from '@/types/auth';
 
+export class AppError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = 'AppError';
+    this.status = status;
+  }
+}
+
 export interface CriarTransferenciaInput {
   bemId: string;
-  unidadeDestinoId: string;
-  localizacaoDestino: string;
+  localizacaoDestinoId: string;
   justificativa: string;
   enviarImediatamente?: boolean;
 }
@@ -27,6 +38,33 @@ export interface ExecutarAcaoInput {
     | 'CANCELAR';
   motivoOuObservacao?: string;
 }
+
+export interface FiltrosBensInput {
+  q?: string;
+  statusContabil?: StatusContabil;
+  apenasDisponiveis?: boolean;
+  page?: number;
+  pageSize?: number;
+}
+
+const TRANSF_INCLUDE = {
+  bem: {
+    include: {
+      centroCusto: true,
+      localizacao: { include: { parent: true } },
+      funcionarioDetentor: true,
+    },
+  },
+  localizacaoOrigem: {
+    include: { parent: true },
+  },
+  localizacaoDestino: {
+    include: { parent: true },
+  },
+  solicitante: {
+    select: { id: true, nome: true, email: true, perfil: true, matricula: true },
+  },
+} satisfies Prisma.TransferenciaInclude;
 
 /**
  * Gera o próximo código de protocolo sequencial anual (Ex: TRF-2026-0001)
@@ -65,25 +103,48 @@ export async function gerarCodigoProtocolo(
 
 /**
  * Validação de Escopo de Movimentação (Regra de Negócio 1):
- * - Pode ser entre unidades diferentes OU na mesma unidade (mudança de sala/setor).
- * - NÃO pode ser exatamente a mesma unidade E a mesma sala/localização.
+ * - Pode ser entre unidades diferentes OU na mesma unidade (mudança de sublocalização/sala).
+ * - NÃO pode ser exatamente a mesma localização física.
  */
 export function validarEscopoMovimentacao(
-  unidadeOrigemId: string,
-  localizacaoOrigem: string,
-  unidadeDestinoId: string,
-  localizacaoDestino: string
+  localizacaoOrigemId: string,
+  localizacaoDestinoId: string
 ) {
-  const mesmaUnidade = unidadeOrigemId === unidadeDestinoId;
-  const mesmaLocalizacao =
-    localizacaoOrigem.trim().toLowerCase() ===
-    localizacaoDestino.trim().toLowerCase();
-
-  if (mesmaUnidade && mesmaLocalizacao) {
-    throw new Error(
-      'Movimentação inválida: A unidade e localização de destino não podem ser idênticas às de origem. É necessário alterar a sala/setor ou a unidade.'
+  if (localizacaoOrigemId === localizacaoDestinoId) {
+    throw new AppError(
+      'Movimentação inválida: a localização de destino não pode ser idêntica à localização de origem.'
     );
   }
+}
+
+/**
+ * Valida se o usuário pertence à unidade (nível 1) da localização da transferência.
+ */
+function validarPertencimentoUnidade(
+  usuarioLoc: Pick<Localizacao, 'codigo' | 'nome' | 'unidadeCodigo'>,
+  transferenciaLoc: Pick<Localizacao, 'codigo' | 'nome' | 'unidadeCodigo'>,
+  papel: 'origem' | 'destino'
+) {
+  if (usuarioLoc.unidadeCodigo !== transferenciaLoc.unidadeCodigo) {
+    throw new AppError(
+      `Acesso negado: o usuário pertence à unidade ${usuarioLoc.unidadeCodigo} (${usuarioLoc.nome}) e não pode aprovar pela unidade de ${papel} ${transferenciaLoc.unidadeCodigo} (${transferenciaLoc.nome}).`,
+      403
+    );
+  }
+}
+
+async function buscarUsuarioComLocalizacao(
+  tx: Prisma.TransactionClient,
+  usuarioId: string
+) {
+  const usuarioDb = await tx.usuario.findUnique({
+    where: { id: usuarioId },
+    include: { localizacao: true },
+  });
+  if (!usuarioDb || !usuarioDb.ativo) {
+    throw new AppError('Usuário autenticado não encontrado ou inativo.', 403);
+  }
+  return usuarioDb;
 }
 
 /**
@@ -93,27 +154,40 @@ export async function criarTransferencia(
   input: CriarTransferenciaInput,
   usuario: UserSession
 ) {
-  // 1. Validar preenchimento dos campos obrigatórios
-  if (!input.bemId) throw new Error('O bem patrimonial deve ser informado.');
-  if (!input.unidadeDestinoId)
-    throw new Error('A unidade de destino é obrigatória.');
-  if (!input.localizacaoDestino?.trim())
-    throw new Error('A localização de destino é obrigatória.');
+  if (!input.bemId) throw new AppError('O bem patrimonial deve ser informado.');
+  if (!input.localizacaoDestinoId)
+    throw new AppError('A localização de destino é obrigatória.');
   if (!input.justificativa?.trim())
-    throw new Error('A justificativa da transferência é obrigatória.');
+    throw new AppError('A justificativa da transferência é obrigatória.');
 
   return await prisma.$transaction(async (tx) => {
-    // 2. Buscar o bem e garantir que existe e está apto
     const bem = await tx.bemPatrimonial.findUnique({
       where: { id: input.bemId },
-      include: { unidadeAtual: true },
+      include: { localizacao: true },
     });
 
     if (!bem) {
-      throw new Error('Bem patrimonial não encontrado.');
+      throw new AppError('Bem patrimonial não encontrado.', 404);
     }
 
-    // Verificar se já existe transferência ativa para esse bem
+    if (bem.statusContabil === StatusContabil.BAIXADO) {
+      throw new AppError(
+        `Movimentação bloqueada: o bem (Reduzido ${bem.reduzido}${bem.plaqueta ? ` / Plaqueta ${bem.plaqueta}` : ''}) possui status contábil BAIXADO e não pode ser transferido.`
+      );
+    }
+
+    if (bem.statusOperacional !== StatusOperacionalBem.DISPONIVEL) {
+      throw new AppError(
+        `O bem (Reduzido ${bem.reduzido}) não está disponível para transferência (Status atual: ${bem.statusOperacional}).`
+      );
+    }
+
+    if (!bem.localizacaoId || !bem.localizacao) {
+      throw new AppError(
+        'O bem não possui localização física cadastrada para servir como origem da transferência.'
+      );
+    }
+
     const transferenciaAtiva = await tx.transferencia.findFirst({
       where: {
         bemId: bem.id,
@@ -129,50 +203,45 @@ export async function criarTransferencia(
     });
 
     if (transferenciaAtiva) {
-      throw new Error(
-        `O bem ${bem.codigoPatrimonio} já possui uma movimentação em andamento (Protocolo: ${transferenciaAtiva.codigoProtocolo}, Status: ${transferenciaAtiva.status}).`
+      throw new AppError(
+        `O bem já possui uma movimentação em andamento (Protocolo: ${transferenciaAtiva.codigoProtocolo}, Status: ${transferenciaAtiva.status}).`
       );
     }
 
-    // 3. Validar escopo de movimentação com os dados reais do bem no banco
-    validarEscopoMovimentacao(
-      bem.unidadeAtualId,
-      bem.localizacaoAtual,
-      input.unidadeDestinoId,
-      input.localizacaoDestino
-    );
+    const destino = await tx.localizacao.findUnique({
+      where: { id: input.localizacaoDestinoId },
+    });
 
-    // 4. Gerar número de protocolo
+    if (!destino || !destino.ativo) {
+      throw new AppError('Localização de destino não encontrada ou inativa.', 404);
+    }
+
+    validarEscopoMovimentacao(bem.localizacaoId, destino.id);
+
     const codigoProtocolo = await gerarCodigoProtocolo(tx);
-
     const statusInicial = input.enviarImediatamente
       ? StatusTransferencia.AGUARDANDO_PATRIMONIO
       : StatusTransferencia.RASCUNHO;
 
-    // 5. Criar registro da Transferência
     const novaTransferencia = await tx.transferencia.create({
       data: {
         codigoProtocolo,
         bemId: bem.id,
         solicitanteId: usuario.id,
-        unidadeOrigemId: bem.unidadeAtualId,
-        localizacaoOrigem: bem.localizacaoAtual,
-        unidadeDestinoId: input.unidadeDestinoId,
-        localizacaoDestino: input.localizacaoDestino.trim(),
+        localizacaoOrigemId: bem.localizacaoId,
+        localizacaoDestinoId: destino.id,
         justificativa: input.justificativa.trim(),
         status: statusInicial,
       },
     });
 
-    // 6. Atualizar status do Bem se já enviado
     if (input.enviarImediatamente) {
       await tx.bemPatrimonial.update({
         where: { id: bem.id },
-        data: { statusBem: 'EM_TRANSFERENCIA' },
+        data: { statusOperacional: StatusOperacionalBem.EM_TRANSFERENCIA },
       });
     }
 
-    // 7. Gravar histórico inicial imutável
     await tx.historicoTransferencia.create({
       data: {
         transferenciaId: novaTransferencia.id,
@@ -196,7 +265,7 @@ export async function criarTransferencia(
           tipoEvento: TipoEventoHistorico.ENVIADA_PATRIMONIO,
           statusAnterior: StatusTransferencia.RASCUNHO,
           statusNovo: StatusTransferencia.AGUARDANDO_PATRIMONIO,
-          observacao: 'Encaminhado para a fila de validação patrimonial do DFAS.',
+          observacao: 'Encaminhado para a fila de validação patrimonial (DFAS).',
         },
       });
     }
@@ -218,21 +287,23 @@ export async function enviarParaPatrimonio(
       include: { bem: true },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
     if (trf.status !== StatusTransferencia.RASCUNHO) {
-      throw new Error('Apenas transferências em RASCUNHO podem ser enviadas.');
+      throw new AppError('Apenas transferências em RASCUNHO podem ser enviadas.');
     }
     if (
       trf.solicitanteId !== usuario.id &&
       usuario.perfil !== PerfilUsuario.PATRIMONIO
     ) {
-      throw new Error('Apenas o solicitante responsável pode enviar o rascunho.');
+      throw new AppError('Apenas o solicitante responsável pode enviar o rascunho.', 403);
+    }
+    if (trf.bem.statusContabil === StatusContabil.BAIXADO) {
+      throw new AppError('Bens com status contábil BAIXADO não podem ser transferidos.');
     }
 
-    // Atualiza status do bem
     await tx.bemPatrimonial.update({
       where: { id: trf.bemId },
-      data: { statusBem: 'EM_TRANSFERENCIA' },
+      data: { statusOperacional: StatusOperacionalBem.EM_TRANSFERENCIA },
     });
 
     const atualizada = await tx.transferencia.update({
@@ -248,7 +319,7 @@ export async function enviarParaPatrimonio(
         tipoEvento: TipoEventoHistorico.ENVIADA_PATRIMONIO,
         statusAnterior: StatusTransferencia.RASCUNHO,
         statusNovo: StatusTransferencia.AGUARDANDO_PATRIMONIO,
-        observacao: 'Rascunho finalizado e submetido para validação do DFAS.',
+        observacao: 'Rascunho finalizado e submetido para validação do Patrimônio (DFAS).',
       },
     });
 
@@ -266,21 +337,24 @@ export async function validarPatrimonio(
   observacao?: string
 ) {
   if (usuario.perfil !== PerfilUsuario.PATRIMONIO) {
-    throw new Error(
-      'Apenas membros do Núcleo de Patrimônio (DFAS) podem validar transferências.'
+    throw new AppError(
+      'Apenas membros do Patrimônio (DFAS) podem validar transferências.',
+      403
     );
   }
 
   return await prisma.$transaction(async (tx) => {
     const trf = await tx.transferencia.findUnique({
       where: { id: transferenciaId },
+      include: { bem: true },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
     if (trf.status !== StatusTransferencia.AGUARDANDO_PATRIMONIO) {
-      throw new Error(
-        'A transferência não está no status AGUARDANDO_PATRIMONIO.'
-      );
+      throw new AppError('A transferência não está no status AGUARDANDO_PATRIMONIO.');
+    }
+    if (trf.bem.statusContabil === StatusContabil.BAIXADO) {
+      throw new AppError('Bens BAIXADOS não podem prosseguir em transferência.');
     }
 
     const agora = new Date();
@@ -312,7 +386,7 @@ export async function validarPatrimonio(
 }
 
 /**
- * Aprovação da Unidade de Origem (Obrigatória)
+ * Aprovação da Unidade de Origem (Obrigatória + Validação de Unidade)
  * AGUARDANDO_ORIGEM -> AGUARDANDO_DESTINO
  */
 export async function aprovarOrigem(
@@ -321,20 +395,29 @@ export async function aprovarOrigem(
   observacao?: string
 ) {
   if (usuario.perfil !== PerfilUsuario.ORIGEM) {
-    throw new Error(
-      'Apenas o Gestor da Unidade de Origem (perfil ORIGEM) pode autorizar a liberação do bem.'
+    throw new AppError(
+      'Apenas o Gestor da Unidade de Origem (perfil ORIGEM) pode autorizar a liberação do bem.',
+      403
     );
   }
 
   return await prisma.$transaction(async (tx) => {
+    const usuarioDb = await buscarUsuarioComLocalizacao(tx, usuario.id);
+    if (usuarioDb.perfil !== PerfilUsuario.ORIGEM) {
+      throw new AppError('Perfil do usuário não autorizado para aprovação de origem.', 403);
+    }
+
     const trf = await tx.transferencia.findUnique({
       where: { id: transferenciaId },
+      include: { localizacaoOrigem: true },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
     if (trf.status !== StatusTransferencia.AGUARDANDO_ORIGEM) {
-      throw new Error('A transferência não está aguardando aprovação da origem.');
+      throw new AppError('A transferência não está aguardando aprovação da origem.');
     }
+
+    validarPertencimentoUnidade(usuarioDb.localizacao, trf.localizacaoOrigem, 'origem');
 
     const agora = new Date();
     const atualizada = await tx.transferencia.update({
@@ -356,7 +439,7 @@ export async function aprovarOrigem(
         statusNovo: StatusTransferencia.AGUARDANDO_DESTINO,
         observacao:
           observacao?.trim() ||
-          'Liberação do bem aprovada pelo responsável da unidade de origem.',
+          `Liberação do bem aprovada pela unidade de origem (${trf.localizacaoOrigem.codigo}).`,
       },
     });
 
@@ -365,7 +448,7 @@ export async function aprovarOrigem(
 }
 
 /**
- * Aprovação da Unidade de Destino (Obrigatória)
+ * Aprovação da Unidade de Destino (Obrigatória + Validação de Unidade)
  * AGUARDANDO_DESTINO -> AGUARDANDO_LOGISTICA
  */
 export async function aprovarDestino(
@@ -374,22 +457,29 @@ export async function aprovarDestino(
   observacao?: string
 ) {
   if (usuario.perfil !== PerfilUsuario.DESTINO) {
-    throw new Error(
-      'Apenas o Gestor da Unidade de Destino (perfil DESTINO) pode aceitar o recebimento do bem.'
+    throw new AppError(
+      'Apenas o Gestor da Unidade de Destino (perfil DESTINO) pode aceitar o recebimento do bem.',
+      403
     );
   }
 
   return await prisma.$transaction(async (tx) => {
+    const usuarioDb = await buscarUsuarioComLocalizacao(tx, usuario.id);
+    if (usuarioDb.perfil !== PerfilUsuario.DESTINO) {
+      throw new AppError('Perfil do usuário não autorizado para aprovação de destino.', 403);
+    }
+
     const trf = await tx.transferencia.findUnique({
       where: { id: transferenciaId },
+      include: { localizacaoDestino: true },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
     if (trf.status !== StatusTransferencia.AGUARDANDO_DESTINO) {
-      throw new Error(
-        'A transferência não está aguardando aprovação do destino.'
-      );
+      throw new AppError('A transferência não está aguardando aprovação do destino.');
     }
+
+    validarPertencimentoUnidade(usuarioDb.localizacao, trf.localizacaoDestino, 'destino');
 
     const agora = new Date();
     const atualizada = await tx.transferencia.update({
@@ -411,7 +501,7 @@ export async function aprovarDestino(
         statusNovo: StatusTransferencia.AGUARDANDO_LOGISTICA,
         observacao:
           observacao?.trim() ||
-          'Recebimento do bem aceito pelo responsável da unidade de destino.',
+          `Recebimento do bem aceito pela unidade de destino (${trf.localizacaoDestino.codigo}).`,
       },
     });
 
@@ -429,8 +519,9 @@ export async function confirmarRetirada(
   observacao?: string
 ) {
   if (usuario.perfil !== PerfilUsuario.LOGISTICA) {
-    throw new Error(
-      'Apenas o Apoio Logístico (DFAL / perfil LOGISTICA) pode confirmar a retirada física do bem.'
+    throw new AppError(
+      'Apenas o Apoio Logístico (DFAL / perfil LOGISTICA) pode confirmar a retirada física do bem.',
+      403
     );
   }
 
@@ -439,11 +530,9 @@ export async function confirmarRetirada(
       where: { id: transferenciaId },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
     if (trf.status !== StatusTransferencia.AGUARDANDO_LOGISTICA) {
-      throw new Error(
-        'A transferência não está pronta para retirada logística.'
-      );
+      throw new AppError('A transferência não está pronta para retirada logística.');
     }
 
     const agora = new Date();
@@ -477,7 +566,7 @@ export async function confirmarRetirada(
 /**
  * Confirmação de Entrega pela Logística (DFAL)
  * EM_TRANSITO -> CONCLUIDA
- * REGRA CRÍTICA: Atualiza atomicamente a unidadeAtualId e localizacaoAtual do BemPatrimonial!
+ * Atualiza atomicamente a localizacaoId e statusOperacional do BemPatrimonial.
  */
 export async function confirmarEntrega(
   transferenciaId: string,
@@ -485,35 +574,33 @@ export async function confirmarEntrega(
   observacao?: string
 ) {
   if (usuario.perfil !== PerfilUsuario.LOGISTICA) {
-    throw new Error(
-      'Apenas o Apoio Logístico (DFAL / perfil LOGISTICA) pode confirmar a entrega física do bem no destino.'
+    throw new AppError(
+      'Apenas o Apoio Logístico (DFAL / perfil LOGISTICA) pode confirmar a entrega física do bem no destino.',
+      403
     );
   }
 
   return await prisma.$transaction(async (tx) => {
     const trf = await tx.transferencia.findUnique({
       where: { id: transferenciaId },
-      include: { bem: true },
+      include: { bem: true, localizacaoDestino: true },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
     if (trf.status !== StatusTransferencia.EM_TRANSITO) {
-      throw new Error('A transferência não está com status EM_TRANSITO.');
+      throw new AppError('A transferência não está com status EM_TRANSITO.');
     }
 
     const agora = new Date();
 
-    // 1. ATUALIZAÇÃO ATÔMICA DO BEM PATRIMONIAL NO DESTINO
     await tx.bemPatrimonial.update({
       where: { id: trf.bemId },
       data: {
-        unidadeAtualId: trf.unidadeDestinoId,
-        localizacaoAtual: trf.localizacaoDestino,
-        statusBem: 'ATIVO',
+        localizacaoId: trf.localizacaoDestinoId,
+        statusOperacional: StatusOperacionalBem.DISPONIVEL,
       },
     });
 
-    // 2. CONCLUI A TRANSFERÊNCIA
     const atualizada = await tx.transferencia.update({
       where: { id: trf.id },
       data: {
@@ -523,7 +610,6 @@ export async function confirmarEntrega(
       },
     });
 
-    // 3. GRAVA HISTÓRICO DE ENTREGA
     await tx.historicoTransferencia.create({
       data: {
         transferenciaId: trf.id,
@@ -534,7 +620,7 @@ export async function confirmarEntrega(
         statusNovo: StatusTransferencia.CONCLUIDA,
         observacao:
           observacao?.trim() ||
-          `Bem entregue com sucesso no destino (${trf.localizacaoDestino}). Localização patrimonial atualizada.`,
+          `Bem entregue com sucesso no destino (${trf.localizacaoDestino.codigo} - ${trf.localizacaoDestino.nome}). Localização patrimonial atualizada.`,
       },
     });
 
@@ -543,8 +629,7 @@ export async function confirmarEntrega(
 }
 
 /**
- * Reprovação de Transferência (Exige motivo obrigatório)
- * Permite reprovar nas etapas: AGUARDANDO_PATRIMONIO, AGUARDANDO_ORIGEM, AGUARDANDO_DESTINO
+ * Reprovação de Transferência (Exige motivo obrigatório e validação de perfil/unidade)
  */
 export async function reprovarTransferencia(
   transferenciaId: string,
@@ -552,34 +637,43 @@ export async function reprovarTransferencia(
   motivo: string
 ) {
   if (!motivo || motivo.trim().length < 5) {
-    throw new Error(
+    throw new AppError(
       'O motivo da reprovação é obrigatório e deve conter pelo menos 5 caracteres.'
     );
   }
 
   return await prisma.$transaction(async (tx) => {
+    const usuarioDb = await buscarUsuarioComLocalizacao(tx, usuario.id);
     const trf = await tx.transferencia.findUnique({
       where: { id: transferenciaId },
+      include: { localizacaoOrigem: true, localizacaoDestino: true },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
 
-    const statusPermitidos: StatusTransferencia[] = [
-      StatusTransferencia.AGUARDANDO_PATRIMONIO,
-      StatusTransferencia.AGUARDANDO_ORIGEM,
-      StatusTransferencia.AGUARDANDO_DESTINO,
-    ];
-
-    if (!statusPermitidos.includes(trf.status)) {
-      throw new Error(
+    if (trf.status === StatusTransferencia.AGUARDANDO_PATRIMONIO) {
+      if (usuarioDb.perfil !== PerfilUsuario.PATRIMONIO) {
+        throw new AppError('Apenas o Patrimônio (DFAS) pode reprovar nesta etapa.', 403);
+      }
+    } else if (trf.status === StatusTransferencia.AGUARDANDO_ORIGEM) {
+      if (usuarioDb.perfil !== PerfilUsuario.ORIGEM) {
+        throw new AppError('Apenas o gestor de ORIGEM pode recusar nesta etapa.', 403);
+      }
+      validarPertencimentoUnidade(usuarioDb.localizacao, trf.localizacaoOrigem, 'origem');
+    } else if (trf.status === StatusTransferencia.AGUARDANDO_DESTINO) {
+      if (usuarioDb.perfil !== PerfilUsuario.DESTINO) {
+        throw new AppError('Apenas o gestor de DESTINO pode recusar nesta etapa.', 403);
+      }
+      validarPertencimentoUnidade(usuarioDb.localizacao, trf.localizacaoDestino, 'destino');
+    } else {
+      throw new AppError(
         `A transferência no status atual (${trf.status}) não pode ser reprovada.`
       );
     }
 
-    // Libera o bem patrimonial
     await tx.bemPatrimonial.update({
       where: { id: trf.bemId },
-      data: { statusBem: 'ATIVO' },
+      data: { statusOperacional: StatusOperacionalBem.DISPONIVEL },
     });
 
     const atualizada = await tx.transferencia.update({
@@ -608,7 +702,6 @@ export async function reprovarTransferencia(
 
 /**
  * Cancelamento de Transferência (Exige motivo obrigatório)
- * Pode ser cancelado antes de entrar em trânsito
  */
 export async function cancelarTransferencia(
   transferenciaId: string,
@@ -616,7 +709,7 @@ export async function cancelarTransferencia(
   motivo: string
 ) {
   if (!motivo || motivo.trim().length < 5) {
-    throw new Error(
+    throw new AppError(
       'O motivo do cancelamento é obrigatório e deve conter pelo menos 5 caracteres.'
     );
   }
@@ -626,7 +719,7 @@ export async function cancelarTransferencia(
       where: { id: transferenciaId },
     });
 
-    if (!trf) throw new Error('Transferência não encontrada.');
+    if (!trf) throw new AppError('Transferência não encontrada.', 404);
 
     const statusBloqueados: StatusTransferencia[] = [
       StatusTransferencia.EM_TRANSITO,
@@ -636,24 +729,22 @@ export async function cancelarTransferencia(
     ];
 
     if (statusBloqueados.includes(trf.status)) {
-      throw new Error(
-        `Transferências no status ${trf.status} não podem ser canceladas.`
-      );
+      throw new AppError(`Transferências no status ${trf.status} não podem ser canceladas.`);
     }
 
     if (
       trf.solicitanteId !== usuario.id &&
       usuario.perfil !== PerfilUsuario.PATRIMONIO
     ) {
-      throw new Error(
-        'Apenas o solicitante da transferência ou o DFAS podem cancelá-la.'
+      throw new AppError(
+        'Apenas o solicitante da transferência ou o Patrimônio (DFAS) podem cancelá-la.',
+        403
       );
     }
 
-    // Libera o bem patrimonial
     await tx.bemPatrimonial.update({
       where: { id: trf.bemId },
-      data: { statusBem: 'ATIVO' },
+      data: { statusOperacional: StatusOperacionalBem.DISPONIVEL },
     });
 
     const atualizada = await tx.transferencia.update({
@@ -681,20 +772,13 @@ export async function cancelarTransferencia(
 }
 
 /**
- * Buscar Transferência Completa com Bem, Unidades, Atores e Histórico Cronológico
+ * Buscar Transferência Completa com Bem, Localizações, Atores e Histórico Cronológico
  */
 export async function buscarTransferenciaPorId(id: string) {
   return await prisma.transferencia.findUnique({
     where: { id },
     include: {
-      bem: {
-        include: { unidadeAtual: true },
-      },
-      solicitante: {
-        select: { id: true, nome: true, email: true, perfil: true, matricula: true },
-      },
-      unidadeOrigem: true,
-      unidadeDestino: true,
+      ...TRANSF_INCLUDE,
       validadoPatrimonioPor: {
         select: { id: true, nome: true, email: true, matricula: true },
       },
@@ -727,7 +811,7 @@ export async function buscarTransferenciaPorId(id: string) {
  */
 export async function listarTransferencias(filtros?: {
   status?: StatusTransferencia;
-  unidadeId?: string;
+  unidadeCodigo?: string;
   solicitanteId?: string;
   termoBusca?: string;
 }) {
@@ -741,39 +825,42 @@ export async function listarTransferencias(filtros?: {
     where.solicitanteId = filtros.solicitanteId;
   }
 
-  if (filtros?.unidadeId) {
+  if (filtros?.unidadeCodigo) {
     where.OR = [
-      { unidadeOrigemId: filtros.unidadeId },
-      { unidadeDestinoId: filtros.unidadeId },
+      { localizacaoOrigem: { unidadeCodigo: filtros.unidadeCodigo } },
+      { localizacaoDestino: { unidadeCodigo: filtros.unidadeCodigo } },
     ];
   }
 
-  if (filtros?.termoBusca) {
+  if (filtros?.termoBusca?.trim()) {
     const termo = filtros.termoBusca.trim();
-    where.OR = [
-      { codigoProtocolo: { contains: termo, mode: 'insensitive' } },
+    where.AND = [
       {
-        bem: {
-          OR: [
-            { codigoPatrimonio: { contains: termo, mode: 'insensitive' } },
-            { descricao: { contains: termo, mode: 'insensitive' } },
-          ],
-        },
+        OR: [
+          { codigoProtocolo: { contains: termo, mode: 'insensitive' } },
+          {
+            bem: {
+              OR: [
+                { plaqueta: { contains: termo, mode: 'insensitive' } },
+                { reduzido: { contains: termo, mode: 'insensitive' } },
+                { nome: { contains: termo, mode: 'insensitive' } },
+              ],
+            },
+          },
+          { localizacaoOrigem: { codigo: { contains: termo, mode: 'insensitive' } } },
+          { localizacaoOrigem: { nome: { contains: termo, mode: 'insensitive' } } },
+          { localizacaoDestino: { codigo: { contains: termo, mode: 'insensitive' } } },
+          { localizacaoDestino: { nome: { contains: termo, mode: 'insensitive' } } },
+        ],
       },
     ];
   }
 
   return await prisma.transferencia.findMany({
     where,
-    include: {
-      bem: true,
-      unidadeOrigem: true,
-      unidadeDestino: true,
-      solicitante: {
-        select: { id: true, nome: true, email: true },
-      },
-    },
+    include: TRANSF_INCLUDE,
     orderBy: { criadoEm: 'desc' },
+    take: 100,
   });
 }
 
@@ -785,7 +872,6 @@ export async function listarPendenciasDoUsuario(usuario: UserSession) {
 
   switch (usuario.perfil) {
     case PerfilUsuario.SOLICITANTE:
-      // Rascunhos aguardando finalização e envio
       where = {
         solicitanteId: usuario.id,
         status: StatusTransferencia.RASCUNHO,
@@ -793,30 +879,30 @@ export async function listarPendenciasDoUsuario(usuario: UserSession) {
       break;
 
     case PerfilUsuario.PATRIMONIO:
-      // Fila do DFAS: aguardando validação patrimonial
       where = {
         status: StatusTransferencia.AGUARDANDO_PATRIMONIO,
       };
       break;
 
     case PerfilUsuario.ORIGEM:
-      // Aguardando liberação da origem
       where = {
         status: StatusTransferencia.AGUARDANDO_ORIGEM,
-        unidadeOrigemId: usuario.unidadeId,
+        localizacaoOrigem: {
+          unidadeCodigo: usuario.unidadeCodigo,
+        },
       };
       break;
 
     case PerfilUsuario.DESTINO:
-      // Aguardando aceite do destino
       where = {
         status: StatusTransferencia.AGUARDANDO_DESTINO,
-        unidadeDestinoId: usuario.unidadeId,
+        localizacaoDestino: {
+          unidadeCodigo: usuario.unidadeCodigo,
+        },
       };
       break;
 
     case PerfilUsuario.LOGISTICA:
-      // Fila DFAL: tanto as prontas para retirada quanto as em trânsito prontas para entrega
       where = {
         status: {
           in: [
@@ -830,40 +916,92 @@ export async function listarPendenciasDoUsuario(usuario: UserSession) {
 
   return await prisma.transferencia.findMany({
     where,
-    include: {
-      bem: true,
-      unidadeOrigem: true,
-      unidadeDestino: true,
-      solicitante: {
-        select: { id: true, nome: true },
-      },
-    },
+    include: TRANSF_INCLUDE,
     orderBy: { criadoEm: 'asc' },
   });
 }
 
 /**
- * Listagem de Bens Disponíveis para Movimentação
+ * Listagem paginada no servidor de Bens Patrimoniais
+ * Busca por plaqueta, reduzido, nome, localização e centro de custo.
  */
-export async function listarBensDisponiveis(termo?: string) {
-  const where: Prisma.BemPatrimonialWhereInput = {
-    statusBem: 'ATIVO',
-  };
+export async function listarBensPaginados(input: FiltrosBensInput = {}) {
+  const page = Math.max(1, Number(input.page) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(input.pageSize) || 25));
+  const q = input.q?.trim() || '';
 
-  if (termo?.trim()) {
-    const q = termo.trim();
+  const where: Prisma.BemPatrimonialWhereInput = {};
+
+  if (input.apenasDisponiveis) {
+    where.statusOperacional = StatusOperacionalBem.DISPONIVEL;
+    where.statusContabil = { not: StatusContabil.BAIXADO };
+    where.localizacaoId = { not: null };
+  } else if (input.statusContabil) {
+    where.statusContabil = input.statusContabil;
+  }
+
+  if (q) {
     where.OR = [
-      { codigoPatrimonio: { contains: q, mode: 'insensitive' } },
-      { descricao: { contains: q, mode: 'insensitive' } },
-      { localizacaoAtual: { contains: q, mode: 'insensitive' } },
+      { plaqueta: { contains: q, mode: 'insensitive' } },
+      { reduzido: { contains: q, mode: 'insensitive' } },
+      { nome: { contains: q, mode: 'insensitive' } },
+      {
+        localizacao: {
+          OR: [
+            { codigo: { contains: q, mode: 'insensitive' } },
+            { nome: { contains: q, mode: 'insensitive' } },
+          ],
+        },
+      },
+      {
+        centroCusto: {
+          OR: [
+            { codigo: { contains: q, mode: 'insensitive' } },
+            { sigla: { contains: q, mode: 'insensitive' } },
+            { nome: { contains: q, mode: 'insensitive' } },
+          ],
+        },
+      },
     ];
   }
 
-  return await prisma.bemPatrimonial.findMany({
-    where,
-    include: {
-      unidadeAtual: true,
-    },
-    orderBy: { codigoPatrimonio: 'asc' },
-  });
+  const [total, items] = await Promise.all([
+    prisma.bemPatrimonial.count({ where }),
+    prisma.bemPatrimonial.findMany({
+      where,
+      include: {
+        centroCusto: true,
+        localizacao: { include: { parent: true } },
+        funcionarioDetentor: true,
+        transferencias: {
+          where: {
+            status: {
+              notIn: [
+                StatusTransferencia.CONCLUIDA,
+                StatusTransferencia.REPROVADA,
+                StatusTransferencia.CANCELADA,
+              ],
+            },
+          },
+          select: {
+            id: true,
+            codigoProtocolo: true,
+            status: true,
+          },
+          take: 1,
+        },
+      },
+      orderBy: [{ plaqueta: 'asc' }, { reduzido: 'asc' }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
+
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize)),
+  };
 }

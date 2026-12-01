@@ -2,7 +2,6 @@ import { redirect } from 'next/navigation';
 import { getCurrentUser } from '@/lib/auth';
 import Navbar from '@/components/Navbar';
 import PendenciasList from '@/components/PendenciasList';
-import { Clock, ShieldCheck, Building2, Truck, UserCheck } from 'lucide-react';
 import { listarPendenciasDoUsuario } from '@/lib/services/transferenciaService';
 
 export default async function PendenciasPage() {
@@ -16,29 +15,15 @@ export default async function PendenciasPage() {
       case 'SOLICITANTE':
         return 'Seus rascunhos de transferência salvos aguardando envio.';
       case 'PATRIMONIO':
-        return 'Transferências pendentes de validação técnica pelo DFAS (Regra obrigatória 100%).';
+        return 'Transferências pendentes de validação técnica pelo Patrimônio (DFAS).';
       case 'ORIGEM':
-        return `Movimentações aguardando autorização de liberação da sua unidade (${user.unidadeNome || 'Sede'}).`;
+        return `Movimentações aguardando liberação da sua unidade (${user.unidadeCodigo} - ${user.unidadeNome}).`;
       case 'DESTINO':
-        return `Movimentações aguardando aceite de recebimento na sua unidade (${user.unidadeNome || 'Destino'}).`;
+        return `Movimentações aguardando aceite na sua unidade (${user.unidadeCodigo} - ${user.unidadeNome}).`;
       case 'LOGISTICA':
-        return 'Transferências aprovadas pelo DFAL para confirmação de retirada física e entrega.';
+        return 'Transferências aprovadas para confirmação de retirada física e entrega (DFAL).';
       default:
         return 'Fila de itens pendentes de ação.';
-    }
-  };
-
-  const getIconeFila = (perfil: string) => {
-    switch (perfil) {
-      case 'PATRIMONIO':
-        return <ShieldCheck className="w-6 h-6 text-purple-600" />;
-      case 'ORIGEM':
-      case 'DESTINO':
-        return <Building2 className="w-6 h-6 text-amber-600" />;
-      case 'LOGISTICA':
-        return <Truck className="w-6 h-6 text-indigo-600" />;
-      default:
-        return <Clock className="w-6 h-6 text-blue-600" />;
     }
   };
 
@@ -50,44 +35,42 @@ export default async function PendenciasPage() {
     criadoEm: p.criadoEm,
     bem: {
       id: p.bem.id,
-      codigoPatrimonio: p.bem.codigoPatrimonio,
-      descricao: p.bem.descricao,
+      reduzido: p.bem.reduzido,
+      plaqueta: p.bem.plaqueta,
+      nome: p.bem.nome,
     },
-    unidadeOrigem: {
-      nome: p.unidadeOrigem.nome,
-      sigla: p.unidadeOrigem.sigla,
+    localizacaoOrigem: {
+      codigo: p.localizacaoOrigem.codigo,
+      nome: p.localizacaoOrigem.nome,
+      unidadeCodigo: p.localizacaoOrigem.unidadeCodigo,
     },
-    localizacaoOrigem: p.localizacaoOrigem,
-    unidadeDestino: {
-      nome: p.unidadeDestino.nome,
-      sigla: p.unidadeDestino.sigla,
+    localizacaoDestino: {
+      codigo: p.localizacaoDestino.codigo,
+      nome: p.localizacaoDestino.nome,
+      unidadeCodigo: p.localizacaoDestino.unidadeCodigo,
     },
-    localizacaoDestino: p.localizacaoDestino,
     solicitante: {
       nome: p.solicitante.nome,
     },
   }));
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-neutral-50 pb-16">
       <Navbar user={user} totalPendencias={pendencias.length} />
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              {getIconeFila(user.perfil)}
-              <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-                Minhas Pendências
-              </h1>
-              <span className="ml-2 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300">
-                {pendencias.length}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              {getDescricaoFila(user.perfil)}
-            </p>
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-6">
+        <div>
+          <div className="flex items-center gap-3">
+            <h1 className="text-2xl font-bold text-neutral-900 tracking-tight">
+              Minhas Pendências
+            </h1>
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary-50 text-primary-700 border border-primary-200">
+              {pendencias.length}
+            </span>
           </div>
+          <p className="text-xs text-neutral-500 mt-1">
+            {getDescricaoFila(user.perfil)}
+          </p>
         </div>
 
         <PendenciasList user={user} transferencias={pendenciasFormatadas} />

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getCurrentUser } from '@/lib/auth';
 import {
+  AppError,
   criarTransferencia,
   listarTransferencias,
 } from '@/lib/services/transferenciaService';
@@ -15,12 +16,12 @@ export async function GET(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const status = searchParams.get('status') as StatusTransferencia | null;
-    const unidadeId = searchParams.get('unidadeId') || undefined;
+    const unidadeCodigo = searchParams.get('unidadeCodigo') || undefined;
     const termoBusca = searchParams.get('q') || undefined;
 
     const transferencias = await listarTransferencias({
       status: status || undefined,
-      unidadeId,
+      unidadeCodigo,
       termoBusca,
     });
 
@@ -42,13 +43,12 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json();
-    const { bemId, unidadeDestinoId, localizacaoDestino, justificativa, enviarImediatamente } = body;
+    const { bemId, localizacaoDestinoId, justificativa, enviarImediatamente } = body;
 
     const novaTransferencia = await criarTransferencia(
       {
         bemId,
-        unidadeDestinoId,
-        localizacaoDestino,
+        localizacaoDestinoId,
         justificativa,
         enviarImediatamente: Boolean(enviarImediatamente),
       },
@@ -65,9 +65,10 @@ export async function POST(request: Request) {
     );
   } catch (error: any) {
     console.error('Erro ao criar transferência:', error);
+    const statusCode = error instanceof AppError ? error.status : 400;
     return NextResponse.json(
       { error: error.message || 'Erro ao processar criação da transferência' },
-      { status: 400 }
+      { status: statusCode }
     );
   }
 }

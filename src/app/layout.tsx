@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "SIMPI - Sistema Integrado de Movimentação Patrimonial e Inventário",
-  description: "Gestão, transferência e rastreabilidade contínua de bens patrimoniais",
+  title: "SIMPI - CPTM | Movimentação Patrimonial e Inventário",
+  description: "Sistema Integrado de Movimentação Patrimonial e Inventário da CPTM",
 };
 
 export default function RootLayout({
@@ -13,7 +13,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="pt-BR">
-      <body className="antialiased font-sans text-slate-800 bg-slate-50 min-h-screen">
+      <body className="antialiased font-sans text-neutral-800 bg-neutral-50 min-h-screen">
         {children}
       </body>
     </html>
